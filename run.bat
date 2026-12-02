@@ -1,0 +1,6 @@
+@echo off
+echo Installing/Updating dependencies...
+call poetry install
+echo Starting UI...
+call poetry run python src/ui.py
+pause
