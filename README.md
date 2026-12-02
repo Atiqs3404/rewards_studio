@@ -19,6 +19,18 @@ A Windows desktop app built on this farmer, with setup, run history and a schedu
 - [Windows Virtual Desktop (Windows only)](#windows-virtual-desktop-windows-only)
 
 
+
+## 🚀 Easy Start (Windows)
+
+If you are on Windows, the easiest way to get started is:
+
+1. **Prerequisites**: Install [Python 3.12+](https://www.python.org/downloads/) and [Poetry](https://python-poetry.org/docs/#installation).
+2. **Run**: Double-click **`run.bat`** in the root folder.
+   - This will automatically install dependencies and launch the Desktop UI.
+3. **Setup**: Click **"+ Add New Account"** in the UI to add your account and sign in.
+
+---
+
 ## Core Setup & Running Instructions
 
 > [!IMPORTANT]
@@ -306,4 +318,5 @@ $env:USE_VIRTUAL_DESKTOP="true"; python src/main.py
 
 Please open up a GitHub issue if you run into any difficulties.
 #   r e w a r d s _ s t u d i o _ o l d  
+ #   r e w a r d s _ s t u d i o  
  
