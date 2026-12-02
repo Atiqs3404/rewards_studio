@@ -54,9 +54,10 @@ class _WarningHandler(logging.Handler):
 		for name, prefix, code in WARNING_LOG_PAIRS:
 			if record.name == name and str(record.msg).startswith(prefix):
 				key = (_account.get(), code)
-				if code == "llm_unavailable" and key in self.seen:
-					return
-				self.seen.add(key)
+				with self.recorder._mutex:
+					if code == "llm_unavailable" and key in self.seen:
+						return
+					self.seen.add(key)
 				try:
 					self.recorder.emit("warning", code=code, detail=record.getMessage())
 				except Exception:

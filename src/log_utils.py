@@ -5,6 +5,8 @@
 before this runs, so import order does not matter.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import os
 import re
@@ -58,6 +60,33 @@ LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 DATE_FORMAT = "%H:%M:%S"
 
 _configured = False
+_log_account: ContextVar[str | None] = ContextVar("rewards_log_account", default=None)
+
+
+@contextmanager
+def account_context(name: str | None):
+	"""Tag log records emitted in the current thread/task with `name`."""
+	token = _log_account.set(name)
+	try:
+		yield
+	finally:
+		_log_account.reset(token)
+
+
+class _AccountPrefixFormatter(logging.Formatter):
+	"""Include `[account]` after the logger name when running concurrently."""
+
+	def format(self, record: logging.LogRecord) -> str:
+		rendered = super().format(record)
+		account = _log_account.get()
+		if not account:
+			return rendered
+		prefix = f"{record.name}: "
+		idx = rendered.find(prefix)
+		if idx != -1:
+			insert_at = idx + len(prefix)
+			return f"{rendered[:insert_at]}[{account}] {rendered[insert_at:]}"
+		return f"[{account}] {rendered}"
 
 
 def _resolve_level(level: str | int | None) -> int:
@@ -99,7 +128,7 @@ def setup_logging(level: str | int | None = None, log_file: str | None = None) -
 	root = logging.getLogger()
 	root.setLevel(_resolve_level(level))
 
-	formatter = logging.Formatter(LOG_FORMAT, datefmt=DATE_FORMAT)
+	formatter = _AccountPrefixFormatter(LOG_FORMAT, datefmt=DATE_FORMAT)
 
 	# Card descriptions are scraped from the page and are not ASCII outside the
 	# en-US market, which the Windows console encoding cannot represent. Replace

@@ -22,7 +22,7 @@ import main
 import rewards_tasks
 
 
-def capture_console():
+def capture_console(accounts_env: str | None = "one,two,three"):
 	root = logging.getLogger()
 	old_handlers, old_level, old_disabled = root.handlers[:], root.level, root.manager.disable
 	output = io.StringIO()
@@ -67,14 +67,17 @@ def capture_console():
 					setattr(tasks, method, step)
 				return tasks
 
+			env = {"USER_DATA_DIR": folder, "REWARDS_HEADLESS": "true"}
+			if accounts_env is not None:
+				env["REWARDS_ACCOUNTS"] = accounts_env
+
 			with contextlib.ExitStack() as stack:
-				stack.enter_context(mock.patch.dict(os.environ, {"REWARDS_ACCOUNTS": "one,two,three", "USER_DATA_DIR": folder}, clear=True))
+				stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
 				stack.enter_context(mock.patch.object(constants, "RUNS_DIR", os.path.join(folder, "runs"), create=True))
 				stack.enter_context(mock.patch.object(constants, "REPO_ROOT", folder))
 				stack.enter_context(mock.patch.object(log_utils, "_configured", False))
 				stack.enter_context(mock.patch.object(browser.webdriver, "Edge", Driver))
 				stack.enter_context(mock.patch.object(main.rewards_tasks, "RewardsTaskUtils", tasks_for))
-				stack.enter_context(mock.patch.dict(os.environ, {"REWARDS_HEADLESS": "true"}))
 				for method in ("reset_virtual_desktop_state", "switch_back_after_launch", "cleanup_virtual_desktop"):
 					stack.enter_context(mock.patch.object(main.desktop_utils, method, lambda: None))
 				stack.enter_context(mock.patch.object(main.desktop_utils, "prepare_desktop_before_launch", lambda: True))
@@ -92,21 +95,43 @@ def capture_console():
 
 
 class ConsoleGolden(unittest.TestCase):
-	def test_no_new_flag_or_key_preserves_upstream_console_bytes(self):
-		baseline = Path(__file__).with_name("fixtures") / "cli_output_baseline.txt"
-		self.assertEqual(capture_console().encode("utf-8"), baseline.read_bytes().replace(b"\r\n", b"\n"))
+	EXPECTED_TASK_LINES = [
+		"INFO     rewards_tasks: [OK] Bing daily set",
+		"WARNING  rewards_tasks: [SKIP] Explore on Bing: not available in this UI variant (NoSuchElementException)",
+		"ERROR    rewards_tasks: [FAIL] Visual search: opened the sidebar, then the next element never appeared (ElementNeverAppeared)",
+		"ERROR    rewards_tasks: [FAIL] Misc cards: WebDriverException: Message: chrome not reachable",
+		"INFO     rewards_tasks: [OK] Quests",
+		"ERROR    rewards_tasks: [FAIL] Required searches: on the page but not ready in time (TimeoutException)",
+		"INFO     rewards_tasks: [OK] Bonus points",
+	]
 
-	def test_golden_rejects_a_new_no_flag_log_line_then_restores(self):
-		original = main.run_account
-		def leaking(account):
-			main.logger.info("synthetic new flag log leaked")
-			return original(account)
-		result = unittest.TestResult()
-		with mock.patch.object(main, "run_account", side_effect=leaking):
-			ConsoleGolden("test_no_new_flag_or_key_preserves_upstream_console_bytes").run(result)
-		self.assertEqual((result.testsRun, len(result.failures), len(result.errors)), (1, 1, 0))
-		self.assertIn("synthetic new flag log leaked", result.failures[0][1])
-		self.test_no_new_flag_or_key_preserves_upstream_console_bytes()
+	def test_single_account_preserves_clean_console_format(self):
+		lines = capture_console(accounts_env=None).splitlines()
+		self.assertEqual(lines, self.EXPECTED_TASK_LINES)
+
+	def test_multi_account_console_tags_each_account_and_reports_summary(self):
+		lines = capture_console("one,two,three").splitlines()
+		self.assertEqual(lines[0], "INFO     main: Starting 3 accounts concurrently: one, two, three")
+		self.assertEqual(lines[-1], "INFO     main: 2/3 accounts ran")
+		for name in ("one", "two", "three"):
+			self.assertIn(f"INFO     main: === account: {name} ===", lines)
+
+		def lines_for(name: str) -> list[str]:
+			marker = f"[{name}] "
+			return [line.replace(marker, "", 1) for line in lines if marker in line]
+
+		self.assertEqual(lines_for("one"), self.EXPECTED_TASK_LINES)
+		self.assertEqual(
+			lines_for("two"),
+			["ERROR    main: [FAIL] two: ValueError: first page did not load"],
+		)
+		self.assertEqual(
+			lines_for("three"),
+			[
+				*self.EXPECTED_TASK_LINES,
+				"WARNING  main: three: the driver did not shut down cleanly: Message: browser already gone",
+			],
+		)
 
 
 if __name__ == "__main__":

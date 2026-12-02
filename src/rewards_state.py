@@ -413,3 +413,29 @@ def read_state(driver, elements, timeout: float = 30) -> RewardsState:
 		unreadable=whole_page or section_codes or None, open_points=open_points,
 		earned_today=earned_today,
 	)
+
+
+def read_points(driver, elements, timeout: float = 15) -> tuple[int | None, int | None]:
+	"""Best-effort read of (available_balance, earned_today) from the earn page."""
+	try:
+		_require_earn_page(driver, elements, timeout)
+	except Exception:
+		return None, None
+
+	balance = None
+	earned_today = None
+	try:
+		balance = _wait_for(lambda: read_balance(driver, elements), timeout)
+	except Exception:
+		pass
+
+	try:
+		driver.execute_script("arguments[0].click();", elements.get_points_breakdown_button())
+		_wait_for(lambda: _search_points(elements), timeout)
+		earned_today = _earned_today(elements)
+	except Exception:
+		pass
+	finally:
+		_close_sidebar(driver, elements)
+
+	return balance, earned_today

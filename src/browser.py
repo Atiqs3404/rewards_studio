@@ -4,6 +4,8 @@ Shared by main.py and check_selectors.py so both launch the same way and both
 explain a failure instead of dumping a traceback.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import os
 
@@ -14,6 +16,17 @@ import accounts
 import log_utils
 
 logger = logging.getLogger(__name__)
+_per_account_driver_log: ContextVar[bool] = ContextVar("rewards_per_account_driver_log", default=False)
+
+
+@contextmanager
+def per_account_driver_log(enabled: bool = True):
+	"""Suffix REWARDS_DRIVER_LOG with the account name inside this context."""
+	token = _per_account_driver_log.set(enabled)
+	try:
+		yield
+	finally:
+		_per_account_driver_log.reset(token)
 
 # Matched in order against the driver's message, lowercased. selenium reports
 # nearly every one of these as SessionNotCreatedException, so the class alone
@@ -76,8 +89,16 @@ def build_options(account: accounts.Account, *, headless: bool | None = None) ->
 	return options
 
 
-def build_service() -> webdriver.EdgeService:
+def driver_log_path(account: accounts.Account | None = None) -> str | None:
 	driver_log = os.environ.get("REWARDS_DRIVER_LOG")
+	if not driver_log or account is None or not _per_account_driver_log.get():
+		return driver_log
+	root, ext = os.path.splitext(driver_log)
+	return f"{root}.{account.name}{ext}"
+
+
+def build_service(account: accounts.Account | None = None) -> webdriver.EdgeService:
+	driver_log = driver_log_path(account)
 
 	# An explicit driver path skips Selenium Manager entirely, which is also
 	# what fails in #79 when it cannot locate the Edge install.
@@ -105,10 +126,10 @@ def explain(exc: Exception) -> list[str]:
 	return ["The driver's message is below; it did not match a known cause."]
 
 
-def start_driver(account: accounts.Account):
+def start_driver(account: accounts.Account, *, headless: bool | None = None):
 	"""An Edge driver for the account, or None after logging why it failed."""
 	try:
-		return webdriver.Edge(options=build_options(account), service=build_service())
+		return webdriver.Edge(options=build_options(account, headless=headless), service=build_service(account))
 	except WebDriverException as exc:
 		logger.error("[FAIL] %s: could not start Edge with this profile.", account.name)
 		logger.error("       profile directory: %s", account.user_data_dir)

@@ -1,7 +1,10 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import log_utils
 import os
 import random
+import threading
 import time
 from typing import Callable
 from selenium import webdriver
@@ -35,6 +38,30 @@ TASK_IDS = tuple(task_id for task_id, _, _ in TASKS)
 REWARDS_HOME_URL = "https://rewards.bing.com/"
 
 logger = logging.getLogger(__name__)
+_VISUAL_SEARCH_IMAGE_LOCK = threading.Lock()
+_stop_check: ContextVar[Callable[[], bool] | None] = ContextVar("rewards_stop_check", default=None)
+_task_failure_hook: ContextVar[Callable[[str, str | None], None] | None] = ContextVar("rewards_task_failure_hook", default=None)
+
+
+@contextmanager
+def execution_hooks(
+	*,
+	should_stop: Callable[[], bool] | None = None,
+	on_task_failure: Callable[[str, str | None], None] | None = None,
+):
+	"""Attach optional stop-check and task-failure callbacks for the current thread."""
+	stop_token = _stop_check.set(should_stop)
+	fail_token = _task_failure_hook.set(on_task_failure)
+	try:
+		yield
+	finally:
+		_stop_check.reset(stop_token)
+		_task_failure_hook.reset(fail_token)
+
+
+def _should_stop() -> bool:
+	checker = _stop_check.get()
+	return bool(checker and checker())
 
 
 class ElementNeverAppeared(TimeoutException):
@@ -411,10 +438,11 @@ class RewardsTaskUtils:
 			return
 
 		# Do not download an image for an unavailable or already completed task.
-		if not os.path.exists(VISUAL_SEARCH_IMAGE_PATH):
-			logger.info("visual_search.jpg not found. Generating visual search image...")
-			import random_image_for_visual_search
-			random_image_for_visual_search.get_random_image()
+		with _VISUAL_SEARCH_IMAGE_LOCK:
+			if not os.path.exists(VISUAL_SEARCH_IMAGE_PATH):
+				logger.info("visual_search.jpg not found. Generating visual search image...")
+				import random_image_for_visual_search
+				random_image_for_visual_search.get_random_image()
 
 		self.move_to_and_click(self.elements.get_search_now_link_from_visual_search_sidebar)
 
@@ -723,6 +751,8 @@ class RewardsTaskUtils:
 		for i, query in enumerate(
 			queries.related_queries(count)
 		):
+			if _should_stop():
+				break
 			# Re-find and focus the input after each navigation. Bing can omit its
 			# clear button, and results pages do not keep the input auto-focused.
 			search_box = self.wait_for_element(self.elements.get_bing_search_bar)
@@ -734,6 +764,8 @@ class RewardsTaskUtils:
 			self.progress = f"sent {sent} {'search' if sent == 1 else 'searches'}"
 
 			time.sleep(random.uniform(5.5, 7.5))
+			if _should_stop():
+				break
 
 		self.driver.get(REWARDS_HOME_URL)
 		self.tab_utils.ensure_focus()
@@ -804,6 +836,8 @@ class RewardsTaskUtils:
 		# changes between deploys, so a task the current variant does not ship
 		# must not take the remaining ones down with it.
 		for task_id, name, method in TASKS:
+			if _should_stop():
+				break
 			if only is not None and task_id not in only:
 				continue
 			began = time.monotonic()
@@ -823,6 +857,10 @@ class RewardsTaskUtils:
 				logger.info("[OK] %s", name)
 				completed = True
 			except Exception as exc:
+				if _should_stop():
+					run_record.emit("task_end", task=task_id, name=name, outcome="stopped", detail="Stopped by user",
+						progress=self.progress, duration_ms=round((time.monotonic() - began) * 1000))
+					break
 				tag, reason = task_failure_report(exc, self.progress)
 				outcome = "skip" if tag == "SKIP" else "fail"
 
@@ -831,6 +869,18 @@ class RewardsTaskUtils:
 					"[%s] %s: %s", tag, name, reason,
 					exc_info=logger.isEnabledFor(logging.DEBUG)
 				)
+				if outcome == "fail":
+					hook = _task_failure_hook.get()
+					if hook is not None:
+						try:
+							hook(task_id, reason)
+						except Exception:
+							pass
+
+			if _should_stop():
+				run_record.emit("task_end", task=task_id, name=name, outcome=outcome, detail=reason,
+					progress=self.progress, duration_ms=round((time.monotonic() - began) * 1000))
+				break
 
 			# Leave a clean tab state behind for the next task. Both halves of
 			# this matter, and they are separate failures: the right tab has to

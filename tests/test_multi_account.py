@@ -19,6 +19,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -186,14 +187,14 @@ class TestRunLoop(RunLoopTestCase):
 		self._record(lambda name: name != "personal")
 
 		self.assertEqual(main.main(), 0)
-		self.assertEqual(self.calls, ["personal", "spare"])
+		self.assertCountEqual(self.calls, ["personal", "spare"])
 
 	def test_exit_code_is_one_when_no_account_ran(self):
 		accounts_for("personal,spare")
 		self._record(lambda name: False)
 
 		self.assertEqual(main.main(), 1)
-		self.assertEqual(self.calls, ["personal", "spare"])
+		self.assertCountEqual(self.calls, ["personal", "spare"])
 
 	def test_unset_still_runs_the_single_profile(self):
 		accounts_for(None)
@@ -272,12 +273,12 @@ class TestFailureIsolation(RunLoopTestCase):
 				accounts_for("one,two,three")
 
 				self.assertEqual(main.main(), 0)
-				self.assertEqual(started, ["one", "two", "three"])
+				self.assertCountEqual(started, ["one", "two", "three"])
 
 				# Whatever went wrong, a browser that started has to be shut
 				# down or its profile stays locked against the next run.
 				expected = ["one", "three"] if fail_at in ("start", "quit") else ["one", "two", "three"]
-				self.assertEqual(quit_cleanly, expected)
+				self.assertCountEqual(quit_cleanly, expected)
 
 	def test_a_lone_accounts_failure_is_still_a_failing_exit_code(self):
 		# The unset, unchanged path. Its failure has nothing left to protect, so
@@ -292,6 +293,153 @@ class TestFailureIsolation(RunLoopTestCase):
 		main.run_account = boom
 
 		self.assertEqual(main.main(), 1)
+
+
+class TestConcurrentExecution(RunLoopTestCase):
+	"""Verify all configured accounts open and claim rewards concurrently."""
+
+	def setUp(self):
+		super().setUp()
+		self.edge_orig = browser.webdriver.Edge
+		self.tasks_orig = main.rewards_tasks.RewardsTaskUtils
+		self.addCleanup(setattr, browser.webdriver, "Edge", self.edge_orig)
+		self.addCleanup(setattr, main.rewards_tasks, "RewardsTaskUtils", self.tasks_orig)
+
+	def test_all_accounts_launch_browsers_and_claim_rewards_at_once(self):
+		accounts_for("one,two,three")
+		launch_barrier = threading.Barrier(3, timeout=5)
+		claim_barrier = threading.Barrier(3, timeout=5)
+		profiles_seen = {}
+		lock = threading.Lock()
+
+		class ConcurrentDriver:
+			def __init__(self, options, service=None):
+				flag = next(a for a in options.arguments if a.startswith("--user-data-dir="))
+				self.name = os.path.basename(flag.split("=", 1)[1])
+				with lock:
+					profiles_seen[self.name] = flag
+				# Would time out with BrokenBarrierError if browsers launched sequentially.
+				launch_barrier.wait()
+
+			def quit(self):
+				pass
+
+		class ConcurrentTasks:
+			def __init__(self, driver):
+				self.driver = driver
+
+			def complete_all_tasks(self):
+				claim_barrier.wait()
+
+		browser.webdriver.Edge = ConcurrentDriver
+		main.rewards_tasks.RewardsTaskUtils = ConcurrentTasks
+
+		self.assertEqual(main.main(), 0)
+		self.assertEqual(set(profiles_seen), {"one", "two", "three"})
+
+	def test_virtual_desktop_prepares_once_and_switches_back_after_all_launches(self):
+		accounts_for("one,two,three")
+		launch_barrier = threading.Barrier(3, timeout=5)
+		events = []
+		lock = threading.Lock()
+
+		class ConcurrentDriver:
+			def __init__(self, options, service=None):
+				flag = next(a for a in options.arguments if a.startswith("--user-data-dir="))
+				name = os.path.basename(flag.split("=", 1)[1])
+				launch_barrier.wait()
+				with lock:
+					events.append(("launch", name))
+
+			def quit(self):
+				pass
+
+		class ConcurrentTasks:
+			def __init__(self, driver):
+				pass
+
+			def complete_all_tasks(self):
+				with lock:
+					events.append(("tasks", threading.get_ident()))
+
+		browser.webdriver.Edge = ConcurrentDriver
+		main.rewards_tasks.RewardsTaskUtils = ConcurrentTasks
+
+		with (
+			mock.patch.object(main.desktop_utils, "prepare_desktop_before_launch", side_effect=lambda: events.append(("prepare", None)) or True),
+			mock.patch.object(main.desktop_utils, "switch_back_after_launch", side_effect=lambda: events.append(("switch_back", None))),
+			mock.patch.object(main.desktop_utils, "cleanup_virtual_desktop", side_effect=lambda: events.append(("cleanup", None)) or True),
+		):
+			self.assertEqual(main.main(), 0)
+
+		kinds = [kind for kind, _ in events]
+		self.assertEqual(kinds.count("prepare"), 1)
+		self.assertEqual(kinds.count("switch_back"), 1)
+		self.assertEqual(kinds.count("cleanup"), 1)
+		self.assertEqual(kinds[0], "prepare")
+		self.assertEqual(kinds[-1], "cleanup")
+		switch_idx = kinds.index("switch_back")
+		launch_indices = [idx for idx, kind in enumerate(kinds) if kind == "launch"]
+		self.assertEqual(len(launch_indices), 3)
+		self.assertTrue(all(idx < switch_idx for idx in launch_indices))
+
+	def test_concurrent_quest_steps_preserve_every_account_click(self):
+		import quest_steps
+		import run_record
+
+		names = [f"acc{i}" for i in range(6)]
+		barrier = threading.Barrier(len(names), timeout=5)
+
+		def record_for(name):
+			with run_record.account_context(name):
+				barrier.wait()
+				quest_steps.record_click(f"https://rewards.bing.com/earn/quest/{name}", f"https://www.bing.com/?q={name}", f"Step {name}")
+
+		with mock.patch.object(quest_steps, "_today", return_value="2026-12-02"):
+			threads = [threading.Thread(target=record_for, args=(name,)) for name in names]
+			for thread in threads:
+				thread.start()
+			for thread in threads:
+				thread.join()
+
+			for name in names:
+				with run_record.account_context(name):
+					self.assertEqual(
+						quest_steps.clicked_today(),
+						frozenset({(f"https://rewards.bing.com/earn/quest/{name}", f"https://www.bing.com/?q={name}", f"Step {name}")}),
+					)
+
+	def test_per_account_driver_log_when_running_concurrently(self):
+		accounts_for("one,two")
+		seen_logs = {}
+		lock = threading.Lock()
+
+		class Driver:
+			def __init__(self, options, service=None):
+				flag = next(a for a in options.arguments if a.startswith("--user-data-dir="))
+				name = os.path.basename(flag.split("=", 1)[1])
+				with lock:
+					seen_logs[name] = list(service.service_args)
+
+			def quit(self):
+				pass
+
+		class Tasks:
+			def __init__(self, driver):
+				pass
+
+			def complete_all_tasks(self):
+				pass
+
+		browser.webdriver.Edge = Driver
+		main.rewards_tasks.RewardsTaskUtils = Tasks
+
+		log_path = os.path.join(self.temp.name, "driver.log")
+		with mock.patch.dict(os.environ, {"REWARDS_DRIVER_LOG": log_path}):
+			self.assertEqual(main.main(), 0)
+
+		self.assertIn(f"--log-path={os.path.join(self.temp.name, 'driver.one.log')}", seen_logs["one"])
+		self.assertIn(f"--log-path={os.path.join(self.temp.name, 'driver.two.log')}", seen_logs["two"])
 
 
 @unittest.skipUnless(

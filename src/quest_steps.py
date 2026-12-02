@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 import constants
 import run_record
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 FILENAME = "quest-steps-today.json"
 MAX_BYTES = 128 * 1024
 MAX_STEPS = 512
+_lock = threading.Lock()
 
 
 def _today():
@@ -62,7 +64,8 @@ def clicked_today():
 	if not isinstance(account, str) or not account:
 		return frozenset()
 	try:
-		return frozenset(_load(_today()).get(account, ()))
+		with _lock:
+			return frozenset(_load(_today()).get(account, ()))
 	except Exception:
 		return frozenset()
 
@@ -78,22 +81,23 @@ def record_click(card, href, text):
 		if len(account) > 256 or not _identity(row):
 			raise ValueError("invalid quest step identity")
 		today = _today()
-		accounts = _load(today)
-		accounts.setdefault(account, set()).add(row)
-		if sum(map(len, accounts.values())) > MAX_STEPS:
-			raise ValueError("quest step limit reached")
-		value = {"v": 1, "date": today, "accounts": {name: sorted(rows) for name, rows in accounts.items()}}
-		encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-		if len(encoded.encode("utf-8")) > MAX_BYTES:
-			raise ValueError("quest step record too large")
-		path = _path()
-		path.parent.mkdir(parents=True, exist_ok=True)
-		with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-			temp = stream.name
-			stream.write(encoded)
-			stream.flush()
-			os.fsync(stream.fileno())
-		replace_file(temp, path)
+		with _lock:
+			accounts = _load(today)
+			accounts.setdefault(account, set()).add(row)
+			if sum(map(len, accounts.values())) > MAX_STEPS:
+				raise ValueError("quest step limit reached")
+			value = {"v": 1, "date": today, "accounts": {name: sorted(rows) for name, rows in accounts.items()}}
+			encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+			if len(encoded.encode("utf-8")) > MAX_BYTES:
+				raise ValueError("quest step record too large")
+			path = _path()
+			path.parent.mkdir(parents=True, exist_ok=True)
+			with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+				temp = stream.name
+				stream.write(encoded)
+				stream.flush()
+				os.fsync(stream.fileno())
+			replace_file(temp, path)
 	except Exception as exc:
 		logger.debug("Could not save quest steps clicked today (%s)", type(exc).__name__)
 	finally:

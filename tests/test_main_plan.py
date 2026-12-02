@@ -218,7 +218,11 @@ class MainRecordTests(unittest.TestCase):
 
 	def test_prestart_error_does_not_make_a_good_account_failed(self):
 		os.environ["REWARDS_ACCOUNTS"] = "one,two"
-		browser.start_driver.side_effect = [OSError("denied"), self.driver]
+		def start_for(account):
+			if account.name == "one":
+				raise OSError("denied")
+			return self.driver
+		browser.start_driver.side_effect = start_for
 		self.assertEqual(main.main(True), 0)
 		self.assertEqual(self.events()[-1]["result"], "partial")
 
@@ -283,10 +287,14 @@ class MainRecordTests(unittest.TestCase):
 
 	def test_multi_account_events_keep_account_identity_and_driver_cleanup(self):
 		os.environ["REWARDS_ACCOUNTS"] = "one,two"
-		self.factory.side_effect = [ValueError("first account failed"), self.tasks]
+		def tasks_for(driver):
+			if run_record._account.get() == "one":
+				raise ValueError("first account failed")
+			return self.tasks
+		self.factory.side_effect = tasks_for
 		self.assertEqual(main.main(True), 0)
 		events = self.events()
-		self.assertEqual([e["account"] for e in events if e["type"] == "account_end"], ["one", "two"])
+		self.assertCountEqual([e["account"] for e in events if e["type"] == "account_end"], ["one", "two"])
 		self.assertEqual(events[-1]["accounts_started"], 2)
 		self.assertEqual(events[-1]["result"], "partial")
 		self.assertEqual(self.driver.quit.call_count, 2)
